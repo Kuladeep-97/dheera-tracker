@@ -1,0 +1,31 @@
+# Datasets and Outputs
+glove_dataset_frames/
+sample_frames/
+output/
+runs/
+content/
+predictions_output/
+tracker/
+
+# Models
+*.pt
+!best.pt
+*.engine
+*.onnx
+
+# Media
+*.mp4
+*.jpg
+*.png
+
+# Logs
+*.csv
+*.txt
+
+# Python
+__pycache__/
+*.pyc
+
+# Archives
+*.zip
+*.tar.gz
