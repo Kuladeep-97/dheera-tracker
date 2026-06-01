@@ -4,7 +4,7 @@ import numpy as np
 import os
 from ultralytics import YOLO
 
-input_video = "input.mp4"
+input_video = "/content/input.avi" if os.path.exists("/content/input.avi") else "input.avi"
 ports_json = "ports.json"
 model_path = "best.pt"
 output_video = "output_analytics_v1.mp4"
@@ -20,7 +20,7 @@ PANEL_WIDTH = 450
 MOTION_THRESHOLD_PX = 15    # Lowered to catch fine motor tasks (fingers moving) on large arms
 STATIC_TIME_SEC = 3.0       # Increased to prevent false IDLE during slow operations
 MAX_REACH_DISTANCE = 250    # Greatly increased to prevent tracking loss when tracker drifts
-MIN_GLOVE_AREA_PX = 500     # Reverted to 500 to ignore tiny reflections and background noise
+MIN_GLOVE_AREA_PX = 100     # Lowered back to 100 to catch tiny slivers of the glove against blue suit
 
 # Session Tracking
 SESSION_GRACE_PERIOD_SEC = 5.0  # Increased to 5s to bridge tracking gaps caused by the blue suit
@@ -86,15 +86,16 @@ print(f"Processing video from frame {START_FRAME} to {MAX_FRAMES}...")
 frame_count = START_FRAME
 
 # State Trackers
-available_logical_ids = list(range(1, 100))
-active_logical_mapping = {}
-yolo_id_last_seen = {}
-
+next_glove_id = 1
+tracked_gloves = {} # Maps g_id -> (cx, cy)
 glove_motion_state = {} 
-glove_origin_mapping = {} # maps glove_id -> originating port_name
 active_sessions = {}      # KEYED BY PORT_NAME NOW to ensure continuous tracking
 intervention_counters = {} # Maps port_name -> int
 completed_sessions = []
+# Temporal Polygon Persistence State
+port_polygon_history = {} # Maps port_name -> {"poly": array, "frames_missed": int, "color": tuple}
+
+import math
 
 while True:
     ret, frame = cap.read()
@@ -102,11 +103,12 @@ while True:
         break
         
     timestamp = frame_count / fps
-    results = model.track(frame, persist=True, conf=0.15, iou=0.30, retina_masks=True, verbose=False)[0]
+    # Switched back to predict() to bypass ByteTrack dropping valid occlusion masks
+    results = model.predict(frame, conf=0.15, retina_masks=True, verbose=False)[0]
     
     overlay = frame.copy()
     glove_polygons = []
-    glove_ids = []
+    current_gloves = []
     
     if results.masks is not None:
         for i, mask_xy in enumerate(results.masks.xy):
@@ -116,46 +118,63 @@ while True:
             if cv2.contourArea(poly) < MIN_GLOVE_AREA_PX:
                 continue
                 
-            # 2. Filter out untracked transient noise
-            if results.boxes.id is not None and len(results.boxes.id) > i:
-                raw_g_id = int(results.boxes.id[i].item())
-            else:
-                continue # Ignore detections not confirmed by tracker
-                
-            g_id = raw_g_id
-                
-            glove_polygons.append(poly)
-            glove_ids.append(g_id)
-            
             M = cv2.moments(poly)
             if M["m00"] != 0:
                 cx = int(M["m10"] / M["m00"])
                 cy = int(M["m01"] / M["m00"])
             else:
                 cx, cy = poly[0][0], poly[0][1]
-                
-            if g_id not in glove_motion_state:
-                glove_motion_state[g_id] = {"last_cx": cx, "last_cy": cy, "last_moved_time": timestamp, "is_moving": True}
-            else:
-                state = glove_motion_state[g_id]
-                dist = np.sqrt((cx - state["last_cx"])**2 + (cy - state["last_cy"])**2)
-                
-                if dist > MOTION_THRESHOLD_PX:
-                    state["last_cx"] = cx
-                    state["last_cy"] = cy
-                    state["last_moved_time"] = timestamp
-                    state["is_moving"] = True
-                else:
-                    if (timestamp - state["last_moved_time"]) > STATIC_TIME_SEC:
-                        state["is_moving"] = False
-                    else:
-                        state["is_moving"] = True
 
-    # Two-Pass Port Assignment Logic
+            current_gloves.append((cx, cy, poly))
+
+    # 2. Custom Centroid Tracker
+    new_tracked_gloves = {}
+    glove_ids = []
+    
+    for (cx, cy, poly) in current_gloves:
+        best_id = None
+        min_dist = 100 # max pixel jump allowed between frames
+        for t_id, (t_cx, t_cy) in tracked_gloves.items():
+            dist = math.hypot(cx - t_cx, cy - t_cy)
+            if dist < min_dist:
+                min_dist = dist
+                best_id = t_id
+        
+        if best_id is not None:
+            g_id = best_id
+            del tracked_gloves[best_id]
+        else:
+            g_id = next_glove_id
+            next_glove_id += 1
+            
+        new_tracked_gloves[g_id] = (cx, cy)
+        glove_ids.append(g_id)
+        glove_polygons.append(poly)
+        
+        # 3. Motion State Logic
+        if g_id not in glove_motion_state:
+            glove_motion_state[g_id] = {"last_cx": cx, "last_cy": cy, "last_moved_time": timestamp, "is_moving": True}
+        else:
+            state = glove_motion_state[g_id]
+            dist = math.hypot(cx - state["last_cx"], cy - state["last_cy"])
+            
+            if dist > MOTION_THRESHOLD_PX:
+                state["last_cx"] = cx
+                state["last_cy"] = cy
+                state["last_moved_time"] = timestamp
+                state["is_moving"] = True
+            else:
+                if (timestamp - state["last_moved_time"]) > STATIC_TIME_SEC:
+                    state["is_moving"] = False
+                else:
+                    state["is_moving"] = True
+
+    tracked_gloves = new_tracked_gloves
+
+    # 4. Simplified Port Assignment Logic (Ignoring tracker ID history to prevent drops during occlusion ID swaps)
     current_frame_glove_ports = {}
     occupied_ports = set()
     
-    # PASS 1: Strict Physical Overlap (Claims Port Definitively)
     for g_id, poly in zip(glove_ids, glove_polygons):
         glove_mask = np.zeros((height, width), dtype=np.uint8)
         cv2.fillPoly(glove_mask, [poly], 255)
@@ -163,71 +182,39 @@ while True:
         best_port = None
         max_overlap = INTERSECTION_THRESHOLD
         
+        # Pass 1: Physical Overlap
         for port_name, mask in fixed_port_masks.items():
             overlap = cv2.bitwise_and(mask, glove_mask)
             overlap_count = cv2.countNonZero(overlap)
+            
             if overlap_count > max_overlap:
                 max_overlap = overlap_count
                 best_port = port_name
                 
-        if best_port:
-            current_frame_glove_ports[g_id] = best_port
-            occupied_ports.add(best_port)
-            glove_origin_mapping[g_id] = best_port
-            
-    # PASS 2: Polygon-Base Distance Fallback
-    for g_id, poly in zip(glove_ids, glove_polygons):
-        if g_id in current_frame_glove_ports:
-            continue # Already claimed in Pass 1
-            
-        best_port = None
-        
-        # Try history mapping first
-        if g_id in glove_origin_mapping:
-            mapped_port = glove_origin_mapping[g_id]
-            if mapped_port not in occupied_ports:
-                # Sanity check: ensure the glove base is still near the historical port
-                pcx, pcy = port_centroids[mapped_port]
-                pts = poly.reshape(-1, 2)
-                min_dist_to_history = np.min(np.sqrt((pts[:, 0] - pcx)**2 + (pts[:, 1] - pcy)**2))
-                
-                # Allow a much larger distance if tracker kept the same ID
-                if min_dist_to_history < MAX_REACH_DISTANCE * 4:
-                    best_port = mapped_port
-                else:
-                    # History is invalid (tracker ID swapped or hallucinated). Delete it.
-                    del glove_origin_mapping[g_id]
-                
-        # If no history, find the closest port to ANY point on the glove (the base of the arm)
+        # Pass 2: Distance Fallback if no overlap
         if not best_port:
             min_dist = float('inf')
-            closest_port = None
             pts = poly.reshape(-1, 2)
             
             for port_name, (pcx, pcy) in port_centroids.items():
-                if port_name in occupied_ports:
-                    continue # Do not steal occupied ports
-                
-                # Calculate distance from all polygon points to this port's centroid
                 dists = np.sqrt((pts[:, 0] - pcx)**2 + (pts[:, 1] - pcy)**2)
                 dist = np.min(dists)
                 
+                # STICKY PORT LOGIC: Heavily favor ports that are already active!
+                if port_name in active_sessions:
+                    dist = dist * 0.2
+                    
                 if dist < min_dist:
                     min_dist = dist
-                    closest_port = port_name
+                    best_port = port_name
                     
-            # Allow gloves to snap back to ports that are already active even if they reach far
-            allowable_distance = MAX_REACH_DISTANCE
-            if closest_port and closest_port in active_sessions:
-                allowable_distance = MAX_REACH_DISTANCE * 4
-                
-            if min_dist < allowable_distance and closest_port:
-                best_port = closest_port
-                glove_origin_mapping[g_id] = closest_port
+            if min_dist > MAX_REACH_DISTANCE * 2:
+                best_port = None
                 
         if best_port:
             current_frame_glove_ports[g_id] = best_port
             occupied_ports.add(best_port) 
+
 
     # Render Gloves
     current_active_gloves = set() # (best_port, g_id)
@@ -266,14 +253,28 @@ while True:
                     csv_f.write(f"COMPLETE,{session['start_time']:.2f},{session['end_time']:.2f},{session['active_duration']:.2f},{session['idle_duration']:.2f},{session['glove_id']},{session_port},{session['intervention_num']},{status}\n")
                 ended_ports.append(session_port)
             else:
-                session["last_timestamp"] = timestamp # Prevent gap jumping when it returns
+                # Glove is temporarily missing (e.g. blocked by blue suit)
+                # Since it's in the grace period, we assume it is still actively working!
+                session["active_duration"] += (timestamp - session["last_timestamp"])
+                session["last_timestamp"] = timestamp 
+                session["total_duration"] = session["active_duration"] + session["idle_duration"]
+                
+                # Increment missing frames for temporal persistence fade-out
+                if session_port in port_polygon_history:
+                    port_polygon_history[session_port]["frames_missed"] += 1
         else:
             # Glove is currently in port
             session["last_seen"] = timestamp
             
             # Update glove ID in case tracker switched IDs
             g_ids = [g for g, p in current_frame_glove_ports.items() if p == session_port]
+            
             if g_ids:
+                # Store the actual polygon for temporal persistence (anti-flicker) rendering
+                idx = glove_ids.index(g_ids[0])
+                poly = glove_polygons[idx]
+                port_polygon_history[session_port] = {"poly": poly, "frames_missed": 0, "color": PORT_COLORS.get(session_port, (0, 255, 0))}
+                
                 # Force strictly port number
                 g_id_str = session_port.split('_')[-1]
                 session["glove_id"] = g_id_str
@@ -315,6 +316,11 @@ while True:
     active_ports_only = {p for p, g in current_active_gloves}
     static_ports_only = {p for p, g in current_static_gloves}
     
+    # Synchronize UI with session state (so Grace Period ports remain visually ACTIVE)
+    for session_port in active_sessions:
+        if session_port not in active_ports_only and session_port not in static_ports_only:
+            active_ports_only.add(session_port)
+            
     for port_name, coords in ports_data.items():
         port_poly = np.array(coords, dtype=np.int32)
         if port_name in active_ports_only:
@@ -355,6 +361,19 @@ while True:
                 cv2.putText(main_feed, f"G:{display_id}", (cx-15, cy), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255,255,255), 2)
         else:
             cv2.polylines(main_feed, [poly], True, (255, 255, 255), 1)
+
+    # Render Temporal Persistence (Ghost Polygons) for occluded gloves in grace period
+    # This maintains visual continuity and prevents flickering during short tracking failures
+    for session_port in active_sessions:
+        if session_port not in current_occupied_ports and session_port in port_polygon_history:
+            history = port_polygon_history[session_port]
+            frames_missed = history["frames_missed"]
+            # Keep polygon visible for 20 frames with gradual fade-out
+            if frames_missed <= 20: 
+                alpha = max(0.2, 0.8 - (frames_missed / 20.0))
+                color = history["color"]
+                fade_color = (int(color[0]*alpha), int(color[1]*alpha), int(color[2]*alpha))
+                cv2.polylines(main_feed, [history["poly"]], True, fade_color, 2)
 
     for port_name, coords in ports_data.items():
         port_poly = np.array(coords, dtype=np.int32)

@@ -6,6 +6,9 @@ runs/
 content/
 predictions_output/
 tracker/
+dataset/
+dataset_occlusion_v1/
+occlusion_raw_frames/
 
 # Models
 *.pt
@@ -17,14 +20,19 @@ tracker/
 *.mp4
 *.jpg
 *.png
+*.avi
+*Zone.Identifier
 
 # Logs
 *.csv
 *.txt
+!requirements.txt
+activity_log.json
 
 # Python
 __pycache__/
 *.pyc
+.ipynb_checkpoints/
 
 # Archives
 *.zip

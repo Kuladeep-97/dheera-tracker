@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Glove Annotator for SAM 2</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 20px; background-color: #1e1e1e; color: #fff; }
+        .container { max-width: 1200px; margin: 0 auto; display: flex; flex-direction: column; align-items: center; }
+        .controls { margin-bottom: 20px; display: flex; gap: 10px; align-items: center; }
+        button { background-color: #4a90e2; border: none; color: white; padding: 10px 20px; border-radius: 5px; cursor: pointer; font-size: 14px; font-weight: bold; }
+        button:hover { background-color: #357abd; }
+        button.danger { background-color: #e74c3c; }
+        button.danger:hover { background-color: #c0392b; }
+        button.success { background-color: #2ecc71; }
+        button.success:hover { background-color: #27ae60; }
+        #canvas-container { position: relative; border: 2px solid #333; box-shadow: 0 4px 6px rgba(0,0,0,0.3); max-width: 100%; }
+        canvas { display: block; cursor: crosshair; max-width: 100%; max-height: 75vh; object-fit: contain; }
+        .info { margin-top: 10px; color: #aaa; font-size: 14px; }
+        select { padding: 10px; border-radius: 5px; background: #333; color: white; border: 1px solid #555; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h2>Glove Point Annotator</h2>
+    
+    <div class="controls">
+        <button id="prevBtn">&larr; Previous</button>
+        <select id="imageSelect"></select>
+        <button id="nextBtn">Next &rarr;</button>
+        <div style="width: 20px;"></div>
+        <button id="undoBtn">Undo Last Point</button>
+        <button id="clearBtn" class="danger">Clear Points</button>
+        <div style="width: 20px;"></div>
+        <button id="exportBtn" class="success">Export glove_points.json</button>
+    </div>
+
+    <div id="canvas-container">
+        <canvas id="imgCanvas"></canvas>
+    </div>
+    
+    <div class="info" id="status">Loading images...</div>
+    <div class="info">Click on every visible glove to drop a point. These points will be used by SAM 2.</div>
+</div>
+
+<script>
+    const canvas = document.getElementById('imgCanvas');
+    const ctx = canvas.getContext('2d');
+    const imageSelect = document.getElementById('imageSelect');
+    const statusDiv = document.getElementById('status');
+    
+    let images = [];
+    let currentIndex = 0;
+    let annotations = {}; // Format: { "filename": { "gloves": [[x,y], [x,y]] } }
+    let currentImg = new Image();
+
+    // Fetch image list from our local server
+    fetch('/list_images')
+        .then(response => response.json())
+        .then(data => {
+            images = data;
+            if (images.length === 0) {
+                statusDiv.innerText = "No images found in occlusion_raw_frames/";
+                return;
+            }
+            
+            // Populate select dropdown
+            images.forEach((img, index) => {
+                const option = document.createElement('option');
+                option.value = index;
+                option.text = `${index + 1}/${images.length}: ${img}`;
+                imageSelect.appendChild(option);
+            });
+            
+            loadImage(0);
+        })
+        .catch(err => {
+            statusDiv.innerText = "Error loading image list. Is server.py running?";
+            console.error(err);
+        });
+
+    function loadImage(index) {
+        if (index < 0 || index >= images.length) return;
+        currentIndex = index;
+        imageSelect.value = index;
+        
+        const filename = images[index];
+        if (!annotations[filename]) {
+            annotations[filename] = { gloves: [] };
+        }
+        
+        currentImg.src = 'occlusion_raw_frames/' + filename;
+        currentImg.onload = () => {
+            canvas.width = currentImg.width;
+            canvas.height = currentImg.height;
+            redraw();
+            statusDiv.innerText = `Image ${index + 1} of ${images.length} loaded.`;
+        };
+    }
+
+    function redraw() {
+        // Draw image
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(currentImg, 0, 0);
+        
+        // Draw points
+        const filename = images[currentIndex];
+        const points = annotations[filename]?.gloves || [];
+        
+        points.forEach((pt, i) => {
+            const x = pt[0];
+            const y = pt[1];
+            
+            // Draw crosshair/point
+            ctx.beginPath();
+            ctx.arc(x, y, 6, 0, 2 * Math.PI, false);
+            ctx.fillStyle = '#ff0000';
+            ctx.fill();
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = '#ffffff';
+            ctx.stroke();
+            
+            // Draw text
+            ctx.fillStyle = '#ffffff';
+            ctx.font = '16px Arial';
+            ctx.fillText(`Glove ${i+1}`, x + 10, y + 5);
+        });
+    }
+
+    // Handle clicks
+    canvas.addEventListener('mousedown', (e) => {
+        const rect = canvas.getBoundingClientRect();
+        
+        // Calculate true scale in case canvas is scaled via CSS
+        const scaleX = canvas.width / rect.width;
+        const scaleY = canvas.height / rect.height;
+        
+        const x = Math.round((e.clientX - rect.left) * scaleX);
+        const y = Math.round((e.clientY - rect.top) * scaleY);
+        
+        const filename = images[currentIndex];
+        annotations[filename].gloves.push([x, y]);
+        redraw();
+    });
+
+    // Button controls
+    document.getElementById('prevBtn').addEventListener('click', () => loadImage(currentIndex - 1));
+    document.getElementById('nextBtn').addEventListener('click', () => loadImage(currentIndex + 1));
+    imageSelect.addEventListener('change', (e) => loadImage(parseInt(e.target.value)));
+    
+    document.getElementById('undoBtn').addEventListener('click', () => {
+        const filename = images[currentIndex];
+        if (annotations[filename] && annotations[filename].gloves.length > 0) {
+            annotations[filename].gloves.pop();
+            redraw();
+        }
+    });
+    
+    document.getElementById('clearBtn').addEventListener('click', () => {
+        const filename = images[currentIndex];
+        if (annotations[filename]) {
+            annotations[filename].gloves = [];
+            redraw();
+        }
+    });
+
+    document.getElementById('exportBtn').addEventListener('click', () => {
+        // Only export images that actually have annotations to keep JSON clean
+        const cleanAnnotations = {};
+        for (const [filename, data] of Object.entries(annotations)) {
+            if (data.gloves && data.gloves.length > 0) {
+                cleanAnnotations[filename] = data;
+            }
+        }
+        
+        const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(cleanAnnotations, null, 2));
+        const downloadAnchorNode = document.createElement('a');
+        downloadAnchorNode.setAttribute("href", dataStr);
+        downloadAnchorNode.setAttribute("download", "glove_points.json");
+        document.body.appendChild(downloadAnchorNode);
+        downloadAnchorNode.click();
+        downloadAnchorNode.remove();
+        
+        alert("glove_points.json exported! You can now upload this to Colab along with the occlusion_raw_frames folder.");
+    });
+</script>
+</body>
+</html>
