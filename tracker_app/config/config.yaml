@@ -1,0 +1,16 @@
+source:
+  type: video
+  path: test_clip_1.avi
+
+# Placeholder for future RTSP camera
+# source:
+#   type: rtsp
+#   url: rtsp://camera/live
+
+pipeline:
+  model_path: best.pt
+  ports_json: ports.json
+  
+server:
+  host: 0.0.0.0
+  port: 8000

@@ -15,6 +15,9 @@ occlusion_raw_frames/
 !best.pt
 *.engine
 *.onnx
+best_openvino_model/
+*.bin
+*.xml
 
 # Media
 *.mp4
